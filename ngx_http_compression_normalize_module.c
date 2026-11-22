@@ -222,9 +222,7 @@ ngx_http_compression_normalize(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 #if (NGX_EXPR)
     ngx_expr_when_id_t        expr_id;
     ngx_conf_expr_ptr_ctx_t  *ctx;
-#endif
 
-#if (NGX_EXPR)
     if (cncf->combinations == NULL
         || cncf->combinations == NGX_CONF_UNSET_PTR)
     {
