@@ -79,28 +79,38 @@ sub check_fairness {
     my $mode = $version == 2 ? 2 : 4;
     my $scheme = $version == 2 ? 'http' : 'https';
     my $stream = sub {
-        my ($path, $encoding) = @_;
-        return $connection->new_stream({ headers => [
+        my ($path, $encoding, $packet) = @_;
+        my $request = { headers => [
             { name => ':method', value => 'GET', mode => $mode },
             { name => ':scheme', value => $scheme, mode => $mode },
             { name => ':path', value => $path, mode => $mode },
             { name => ':authority', value => 'localhost', mode => $mode },
             { name => 'accept-encoding', value => $encoding, mode => $mode },
-        ]});
+        ]};
+        return $connection->new_stream($request) unless $packet;
+
+        $$packet .= $connection->build_new_stream($request);
+        return $connection->{last_stream};
     };
 
     for my $encoding (encodings()) {
         $connection->h2_window(16 * 1024 * 1024) if $version == 2;
-        my $large = $stream->('/fair.txt', $encoding);
-        my $small = $stream->('/ping', 'identity');
+        my $tag = $version == 3 ? "?fair=$encoding" : '';
+        my $packet = '';
+        my $batch = $version == 3 ? \$packet : undef;
+        my $large = $stream->("/fair.txt$tag", $encoding, $batch);
+        my $small = $stream->("/ping$tag", 'identity', $batch);
+        $connection->raw_write($packet) if $batch;
         my $frames = $connection->read(all => [
             { sid => $large, fin => 1 }, { sid => $small, fin => 1 }
         ]);
-        my @finished = map { $_->{sid} }
-            grep { $_->{flags} & 1 && ($_->{sid} == $large || $_->{sid} == $small) }
-            @$frames;
-        is($finished[0], $small,
-            "$encoding HTTP/$version small response finishes first");
+        if ($version == 2) {
+            my @finished = map { $_->{sid} }
+                grep { ($_->{flags} // 0) & 1 && ($_->{sid} == $large || $_->{sid} == $small) }
+                @$frames;
+            is($finished[0], $small,
+                "$encoding HTTP/$version small response finishes first");
+        }
         my ($header) = grep { $_->{type} eq 'HEADERS' && $_->{sid} == $large }
             @$frames;
         is($header->{headers}->{'content-encoding'}, $encoding,

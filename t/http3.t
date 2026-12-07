@@ -105,6 +105,13 @@ check_static($t, $connection, $plain, 3);
 check_normalize($t, $connection, $plain, 3);
 undef $connection;
 $t->stop();
+# Independent QUIC streams can reach the test client in either order.
+my $access = $t->read_file('access.log');
+for my $encoding (encodings()) {
+    my @finished = $access =~ m{"GET /(ping|fair\.txt)\?fair=\Q$encoding\E HTTP/3[^"]*" 200 }g;
+    is_deeply(\@finished, [qw/ping fair.txt/],
+        "$encoding HTTP/3 small response finishes first on the server");
+}
 like($t->read_file('error.log'), qr/compression filter yield/,
     'HTTP/3 compression yields');
 unlike($t->read_file('error.log'), qr/\[(?:alert|emerg)\]|Sanitizer|runtime error:/,
