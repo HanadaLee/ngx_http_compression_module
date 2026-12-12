@@ -19,7 +19,13 @@ typedef struct {
 
 
 typedef struct {
-    ngx_str_t  original_accept_encoding;
+    ngx_str_t     value;
+    ngx_array_t   parts;
+} ngx_http_compression_combination_t;
+
+
+typedef struct {
+    ngx_str_t     original_accept_encoding;
 } ngx_http_compression_normalize_ctx_t;
 
 
@@ -27,19 +33,18 @@ static ngx_int_t ngx_http_compression_normalize_original_variable(
     ngx_http_request_t *r, ngx_http_variable_value_t *v, uintptr_t data);
 static ngx_int_t ngx_http_compression_normalize_add_variables(ngx_conf_t *cf);
 
-static char *ngx_http_compression_normalize(ngx_conf_t *cf,
-    ngx_command_t *cmd, void *conf);
+static char *ngx_http_compression_normalize(ngx_conf_t *cf, ngx_command_t *cmd,
+    void *conf);
 static void *ngx_http_compression_normalize_create_conf(ngx_conf_t *cf);
 static char *ngx_http_compression_normalize_merge_conf(ngx_conf_t *cf,
     void *parent, void *child);
 
-static ngx_int_t ngx_http_compression_normalize_parse(
-    ngx_http_request_t *r, ngx_array_t **encodings);
-static ngx_int_t ngx_http_compression_normalize_encoding(
-    ngx_http_request_t *r, ngx_str_t *part, ngx_array_t *accepted_encodings);
-static ngx_int_t ngx_http_compression_normalize_match(
-    ngx_http_request_t *r, ngx_array_t *accepted_encodings,
-    ngx_array_t *combinations, ngx_str_t *normalized);
+static ngx_int_t ngx_http_compression_normalize_parse(ngx_http_request_t *r,
+    ngx_str_t *value, ngx_array_t *parts);
+static ngx_int_t ngx_http_compression_normalize_encoding(ngx_http_request_t *r,
+    ngx_str_t *part, ngx_array_t *accepted_encodings);
+static ngx_int_t ngx_http_compression_normalize_match(ngx_array_t *accepted,
+    ngx_array_t *combos, ngx_str_t *normalized);
 static ngx_int_t ngx_http_compression_normalize_remove(ngx_http_request_t *r,
     ngx_table_elt_t *header);
 static ngx_int_t ngx_http_compression_normalize_handler(ngx_http_request_t *r);
@@ -109,8 +114,8 @@ static ngx_uint_t  ngx_http_compression_normalize_original_index;
 
 
 static ngx_int_t
-ngx_http_compression_normalize_original_variable(
-    ngx_http_request_t *r, ngx_http_variable_value_t *v, uintptr_t data)
+ngx_http_compression_normalize_original_variable(ngx_http_request_t *r,
+    ngx_http_variable_value_t *v, uintptr_t data)
 {
     ngx_table_elt_t                       *ae;
     ngx_http_compression_normalize_ctx_t  *ctx;
@@ -178,8 +183,7 @@ ngx_http_compression_normalize_create_conf(ngx_conf_t *cf)
 {
     ngx_http_compression_normalize_conf_t  *conf;
 
-    conf = ngx_pcalloc(cf->pool,
-                       sizeof(ngx_http_compression_normalize_conf_t));
+    conf = ngx_pcalloc(cf->pool, sizeof(ngx_http_compression_normalize_conf_t));
     if (conf == NULL) {
         return NULL;
     }
@@ -191,8 +195,8 @@ ngx_http_compression_normalize_create_conf(ngx_conf_t *cf)
 
 
 static char *
-ngx_http_compression_normalize_merge_conf(ngx_conf_t *cf,
-    void *parent, void *child)
+ngx_http_compression_normalize_merge_conf(ngx_conf_t *cf, void *parent,
+    void *child)
 {
     ngx_http_compression_normalize_conf_t  *prev = parent;
     ngx_http_compression_normalize_conf_t  *conf = child;
@@ -216,12 +220,14 @@ ngx_http_compression_normalize(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 {
     ngx_http_compression_normalize_conf_t  *cncf = conf;
 
-    ngx_str_t                *str, *value;
-    ngx_uint_t                i;
-    ngx_array_t              *combinations;
+    ngx_str_t                           *value;
+    ngx_int_t                            rc;
+    ngx_uint_t                           i;
+    ngx_array_t                         *combinations;
+    ngx_http_compression_combination_t  *combo;
 #if (NGX_EXPR)
-    ngx_expr_when_id_t        expr_id;
-    ngx_conf_expr_ptr_ctx_t  *ctx;
+    ngx_expr_when_id_t                   expr_id;
+    ngx_conf_expr_ptr_ctx_t             *ctx;
 
     if (cncf->combinations == NULL
         || cncf->combinations == NGX_CONF_UNSET_PTR)
@@ -265,7 +271,7 @@ ngx_http_compression_normalize(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     }
 
     combinations = ngx_array_create(cf->pool, cf->args->nelts - 1,
-                                    sizeof(ngx_str_t));
+                                    sizeof(ngx_http_compression_combination_t));
     if (combinations == NULL) {
 #if (NGX_EXPR)
         cncf->combinations->nelts--;
@@ -280,15 +286,29 @@ ngx_http_compression_normalize(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 #endif
 
     for (i = 1; i < cf->args->nelts; i++) {
-        str = ngx_array_push(combinations);
-        if (str == NULL) {
-#if (NGX_EXPR)
-            cncf->combinations->nelts--;
-#endif
+        combo = ngx_array_push(combinations);
+        if (combo == NULL) {
             return NGX_CONF_ERROR;
         }
 
-        *str = value[i];
+        combo->value = value[i];
+
+        if (ngx_array_init(&combo->parts, cf->pool, 2, sizeof(ngx_str_t))
+            != NGX_OK)
+        {
+            return NGX_CONF_ERROR;
+        }
+
+        rc = ngx_http_compression_normalize_parse(NULL, &value[i],
+                                                  &combo->parts);
+        if (rc == NGX_DECLINED) {
+            combinations->nelts--;
+            continue;
+        }
+
+        if (rc != NGX_OK) {
+            return NGX_CONF_ERROR;
+        }
     }
 
     return NGX_CONF_OK;
@@ -296,108 +316,66 @@ ngx_http_compression_normalize(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 
 
 static ngx_int_t
-ngx_http_compression_normalize_parse(ngx_http_request_t *r,
-    ngx_array_t **encodings)
+ngx_http_compression_normalize_parse(ngx_http_request_t *r, ngx_str_t *value,
+    ngx_array_t *parts)
 {
-    u_char           *p, *last, *start, *end;
-    ngx_str_t         ae;
-    ngx_str_t        *part;
-    ngx_uint_t        i;
-    ngx_table_elt_t  *h;
+    u_char     *p, *last, *start, *end;
+    ngx_str_t   part, *token;
 
-    h = r->headers_in.accept_encoding;
+    p = value->data;
+    last = p + value->len;
 
-    if (h == NULL || h->value.len == 0) {
-        ngx_log_error(NGX_LOG_INFO, r->connection->log, 0,
-                      "normalize_accept_encoding: no accept-encoding header "
-                      "found, skipping normalization");
+    while (p < last && isspace(*p)) {
+        p++;
+    }
+
+    if (p == last) {
         return NGX_DECLINED;
     }
-
-    ae.len = h->value.len;
-    ae.data = ngx_pnalloc(r->pool, ae.len);
-    if (ae.data == NULL) {
-        return NGX_HTTP_INTERNAL_SERVER_ERROR;
-    }
-
-    ngx_memcpy(ae.data, h->value.data, ae.len);
-
-    for (i = 0; i < ae.len; i++) {
-        ae.data[i] = ngx_tolower(ae.data[i]);
-    }
-
-    while (ae.len > 0 && isspace(ae.data[0])) {
-        ae.data++;
-        ae.len--;
-    }
-
-    while (ae.len > 0 && isspace(ae.data[ae.len - 1])) {
-        ae.len--;
-    }
-
-    if (ae.len == 0) {
-        ngx_log_error(NGX_LOG_INFO, r->connection->log, 0,
-                      "normalize_accept_encoding: accept-encoding header "
-                      "is empty after trimming, skipping modification");
-        return NGX_DECLINED;
-    }
-
-    *encodings = ngx_array_create(r->pool, 4, sizeof(ngx_str_t));
-    if (*encodings == NULL) {
-        return NGX_HTTP_INTERNAL_SERVER_ERROR;
-    }
-
-    p = ae.data;
-    last = ae.data + ae.len;
-    start = p;
 
     while (p < last) {
-        if (*p == ',') {
-            end = p;
+        start = p;
 
-            while (start < end && isspace(*start)) {
-                start++;
-            }
-
-            while (end > start && isspace(*(end - 1))) {
-                end--;
-            }
-
-            if (start < end) {
-                part = ngx_array_push(*encodings);
-                if (part == NULL) {
-                    return NGX_HTTP_INTERNAL_SERVER_ERROR;
-                }
-
-                part->len = end - start;
-                part->data = start;
-            }
-
+        while (p < last && *p != ',') {
             p++;
-            start = p;
+        }
+
+        end = p;
+
+        if (p < last) {
+            p++;
+        }
+
+        while (start < end && isspace(*start)) {
+            start++;
+        }
+
+        while (end > start && isspace(end[-1])) {
+            end--;
+        }
+
+        if (start == end) {
+            continue;
+        }
+
+        part.data = start;
+        part.len = end - start;
+
+        if (r) {
+            if (ngx_http_compression_normalize_encoding(r, &part, parts)
+                != NGX_OK)
+            {
+                return NGX_ERROR;
+            }
 
         } else {
-            p++;
+            token = ngx_array_push(parts);
+            if (token == NULL) {
+                return NGX_ERROR;
+            }
+
+            *token = part;
         }
-    }
-
-    end = p;
-    while (start < end && isspace(*start)) {
-        start++;
-    }
-
-    while (end > start && isspace(*(end - 1))) {
-        end--;
-    }
-
-    if (start < end) {
-        part = ngx_array_push(*encodings);
-        if (part == NULL) {
-            return NGX_HTTP_INTERNAL_SERVER_ERROR;
-        }
-
-        part->len = end - start;
-        part->data = start;
     }
 
     return NGX_OK;
@@ -405,8 +383,8 @@ ngx_http_compression_normalize_parse(ngx_http_request_t *r,
 
 
 static ngx_int_t
-ngx_http_compression_normalize_encoding(ngx_http_request_t *r,
-    ngx_str_t *part, ngx_array_t *accepted_encodings)
+ngx_http_compression_normalize_encoding(ngx_http_request_t *r, ngx_str_t *part,
+    ngx_array_t *accepted_encodings)
 {
     u_char     *semicolon;
     u_char     *p, *last;
@@ -517,162 +495,44 @@ ngx_http_compression_normalize_encoding(ngx_http_request_t *r,
         return NGX_HTTP_INTERNAL_SERVER_ERROR;
     }
 
-    accepted_enc->len = encoding.len;
-    accepted_enc->data = ngx_pnalloc(r->pool, encoding.len);
-    if (accepted_enc->data == NULL) {
-        return NGX_HTTP_INTERNAL_SERVER_ERROR;
-    }
-
-    ngx_memcpy(accepted_enc->data, encoding.data, encoding.len);
+    *accepted_enc = encoding;
 
     return NGX_OK;
 }
 
 
 static ngx_int_t
-ngx_http_compression_normalize_match(ngx_http_request_t *r,
-    ngx_array_t *accepted_encodings, ngx_array_t *combinations,
+ngx_http_compression_normalize_match(ngx_array_t *accepted, ngx_array_t *combos,
     ngx_str_t *normalized)
 {
-    u_char       *p, *last, *start, *end;
-    ngx_str_t    *combination, combo, combo_trimmed;
-    ngx_str_t    *part;
-    ngx_str_t    *combo_encodings, combo_encoding;
-    ngx_str_t    *accepted_encs, accepted_encoding;
-    ngx_uint_t    j, k, i;
-    ngx_uint_t    combinations_nelts;
-    ngx_uint_t    all_included, found;
-    ngx_uint_t    combo_encodings_nelts;
-    ngx_array_t  *combo_parts;
+    ngx_str_t                           *part, *encodings;
+    ngx_uint_t                           i, j, k;
+    ngx_http_compression_combination_t  *combo;
 
-    combination = combinations->elts;
-    combinations_nelts = combinations->nelts;
+    combo = combos->elts;
+    encodings = accepted->elts;
 
-    for (j = 0; j < combinations_nelts; j++) {
-        combo = combination[j];
+    for (i = 0; i < combos->nelts; i++) {
+        part = combo[i].parts.elts;
 
-        if (combo.len == 0) {
-            continue;
-        }
-
-        combo_trimmed.data = ngx_pnalloc(r->pool, combo.len);
-        if (combo_trimmed.data == NULL) {
-            return NGX_HTTP_INTERNAL_SERVER_ERROR;
-        }
-
-        ngx_memcpy(combo_trimmed.data, combo.data, combo.len);
-        combo_trimmed.len = combo.len;
-
-        for (i = 0; i < combo_trimmed.len; i++) {
-            combo_trimmed.data[i] = ngx_tolower(combo_trimmed.data[i]);
-        }
-
-        while (combo_trimmed.len > 0 && isspace(combo_trimmed.data[0])) {
-            combo_trimmed.data++;
-            combo_trimmed.len--;
-        }
-
-        while (combo_trimmed.len > 0
-               && isspace(combo_trimmed.data[combo_trimmed.len - 1]))
-        {
-            combo_trimmed.len--;
-        }
-
-        if (combo_trimmed.len == 0) {
-            continue;
-        }
-
-        /* split combo */
-        combo_parts = ngx_array_create(r->pool, 4, sizeof(ngx_str_t));
-        if (combo_parts == NULL) {
-            return NGX_HTTP_INTERNAL_SERVER_ERROR;
-        }
-
-        p = combo_trimmed.data;
-        last = combo_trimmed.data + combo_trimmed.len;
-        start = p;
-
-        while (p < last) {
-            if (*p == ',') {
-                end = p;
-                while (start < end && isspace(*start)) {
-                    start++;
-                }
-
-                while (end > start && isspace(*(end - 1))) {
-                    end--;
-                }
-
-                if (start < end) {
-                    part = ngx_array_push(combo_parts);
-                    if (part == NULL) {
-                        return NGX_HTTP_INTERNAL_SERVER_ERROR;
-                    }
-
-                    part->len = end - start;
-                    part->data = start;
-                }
-
-                p++;
-                start = p;
-
-            } else {
-                p++;
-            }
-        }
-
-        /* parse last part */
-        end = p;
-        while (start < end && isspace(*start)) {
-            start++;
-        }
-
-        while (end > start && isspace(*(end - 1))) {
-            end--;
-        }
-
-        if (start < end) {
-            part = ngx_array_push(combo_parts);
-            if (part == NULL) {
-                return NGX_HTTP_INTERNAL_SERVER_ERROR;
-            }
-
-            part->len = end - start;
-            part->data = start;
-        }
-
-        /* Check whether all encodings in the combination are accepted. */
-        all_included = 1;
-        combo_encodings = combo_parts->elts;
-        combo_encodings_nelts = combo_parts->nelts;
-        accepted_encs = accepted_encodings->elts;
-
-        for (k = 0; k < combo_encodings_nelts; k++) {
-            combo_encoding = combo_encodings[k];
-            found = 0;
-
-            for (i = 0; i < accepted_encodings->nelts; i++) {
-                accepted_encoding = accepted_encs[i];
-
-                if (accepted_encoding.len == combo_encoding.len
-                    && ngx_strncmp(accepted_encoding.data,
-                                   combo_encoding.data,
-                                   accepted_encoding.len) == 0)
+        for (j = 0; j < combo[i].parts.nelts; j++) {
+            for (k = 0; k < accepted->nelts; k++) {
+                if (part[j].len == encodings[k].len
+                    && ngx_strncasecmp(part[j].data, encodings[k].data,
+                                       part[j].len) == 0)
                 {
-                    found = 1;
                     break;
                 }
             }
 
-            if (!found) {
-                all_included = 0;
+            if (k == accepted->nelts) {
                 break;
             }
         }
 
-        if (all_included) {
-            normalized->len = combo.len;
-            normalized->data = combo.data;
+        if (j == combo[i].parts.nelts) {
+            *normalized = combo[i].value;
+
             return NGX_OK;
         }
     }
@@ -769,13 +629,9 @@ ngx_http_compression_normalize_remove(ngx_http_request_t *r,
 static ngx_int_t
 ngx_http_compression_normalize_handler(ngx_http_request_t *r)
 {
-    ngx_str_t                              *enc_parts;
     ngx_str_t                               normalized;
     ngx_int_t                               rc;
-    ngx_uint_t                              i;
-    ngx_array_t                            *accepted_encodings;
-    ngx_array_t                            *combinations;
-    ngx_array_t                            *encoding_parts;
+    ngx_array_t                             accepted, *combinations;
     ngx_table_elt_t                        *h;
     ngx_http_variable_value_t              *vv;
     ngx_http_compression_normalize_ctx_t   *ctx;
@@ -794,6 +650,15 @@ ngx_http_compression_normalize_handler(ngx_http_request_t *r)
         return NGX_DECLINED;
     }
 
+    h = r->headers_in.accept_encoding;
+
+    if (h == NULL) {
+        ngx_log_error(NGX_LOG_INFO, r->connection->log, 0,
+                      "normalize_accept_encoding: no accept-encoding header "
+                      "found, skipping normalization");
+        return NGX_DECLINED;
+    }
+
     ctx = ngx_http_get_module_ctx(r, ngx_http_compression_normalize_module);
     if (ctx == NULL) {
         ctx = ngx_pcalloc(r->pool,
@@ -805,15 +670,6 @@ ngx_http_compression_normalize_handler(ngx_http_request_t *r)
         ngx_http_set_ctx(r, ctx, ngx_http_compression_normalize_module);
     }
 
-    h = r->headers_in.accept_encoding;
-
-    if (h == NULL) {
-        ngx_log_error(NGX_LOG_INFO, r->connection->log, 0,
-                      "normalize_accept_encoding: no accept-encoding header "
-                      "found, skipping normalization");
-        return NGX_DECLINED;
-    }
-
     /* Save original Accept-Encoding request header */
     ctx->original_accept_encoding.len = h->value.len;
     ctx->original_accept_encoding.data = ngx_pnalloc(r->pool, h->value.len);
@@ -821,8 +677,7 @@ ngx_http_compression_normalize_handler(ngx_http_request_t *r)
         return NGX_HTTP_INTERNAL_SERVER_ERROR;
     }
 
-    ngx_memcpy(ctx->original_accept_encoding.data, h->value.data,
-               h->value.len);
+    ngx_memcpy(ctx->original_accept_encoding.data, h->value.data, h->value.len);
 
     vv = &r->variables[ngx_http_compression_normalize_original_index];
 
@@ -834,43 +689,23 @@ ngx_http_compression_normalize_handler(ngx_http_request_t *r)
         vv->data = ctx->original_accept_encoding.data;
     }
 
-    /* parse Accept-Encoding request header */
-    encoding_parts = NULL;
-
-    if (ngx_http_compression_normalize_parse(r, &encoding_parts) != NGX_OK) {
-        return NGX_DECLINED;
-    }
-
-    /* parse compress encoding and q value */
-    accepted_encodings = ngx_array_create(r->pool,
-                                          encoding_parts->nelts,
-                                          sizeof(ngx_str_t));
-    if (accepted_encodings == NULL) {
+    if (ngx_array_init(&accepted, r->pool, 4, sizeof(ngx_str_t)) != NGX_OK) {
         return NGX_HTTP_INTERNAL_SERVER_ERROR;
     }
 
-    enc_parts = encoding_parts->elts;
-    for (i = 0; i < encoding_parts->nelts; i++) {
-        if (ngx_http_compression_normalize_encoding(r, &enc_parts[i],
-                                                    accepted_encodings)
-            != NGX_OK)
-        {
-            return NGX_HTTP_INTERNAL_SERVER_ERROR;
-        }
+    rc = ngx_http_compression_normalize_parse(r, &h->value, &accepted);
+    if (rc != NGX_OK) {
+        return (rc == NGX_DECLINED) ? rc : NGX_HTTP_INTERNAL_SERVER_ERROR;
     }
 
-    normalized.len = 0;
-    normalized.data = NULL;
-
-    rc = ngx_http_compression_normalize_match(r, accepted_encodings,
-                                              combinations, &normalized);
-
+    rc = ngx_http_compression_normalize_match(&accepted, combinations,
+                                              &normalized);
     if (rc == NGX_OK) {
         h->value.len = normalized.len;
         h->value.data = normalized.data;
 
     } else if (rc == NGX_DECLINED) {
-        for ( /* void */; h; h = h->next) {
+        for ( /* void */ ; h; h = h->next) {
             if (ngx_http_compression_normalize_remove(r, h) != NGX_OK) {
                 return NGX_HTTP_INTERNAL_SERVER_ERROR;
             }
